@@ -1,3 +1,5 @@
+#!/usr/bin/env python3
+
 import sys
 import pty
 import os
@@ -17,34 +19,60 @@ from PyQt5.QtGui import QIcon
 if __name__ != "__main__":
     raise ImportError("This module is not meant to be imported.")
 
-SOCKET = "/tmp/discordo-tray.sock"
-LOCK = open("/tmp/discordo-tray.lock", "w")
-try:
-    fcntl.flock(LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    with socket.socket(socket.AF_UNIX) as client:
-        client.connect(SOCKET)
-        client.sendall(b"open_discordo")
-    sys.exit(0)
-
-
-logo = "/home/goppe-struyck/.config/discordo/logo.png"
-
-pid, master = pty.fork()
-
-if pid == 0:
-    os.execvp("discordo", ["discordo"])
-
-term_pid = -1
-
 
 def on_activated(reason):
     if reason == QSystemTrayIcon.Trigger:
-        toggle_discordo()
+        toggle_tui()
 
 
-def toggle_discordo(only_open=False):
-    global master, term_pid
+def parse_args():
+    open = False
+    logo = None
+    name = None
+
+    iterator = enumerate(sys.argv[1:])
+
+    while True:
+        i, arg = next(iterator, (None, None))
+        match arg:
+            case "--open":
+                open = True
+            case "--logo":
+                logo = sys.argv[i + 2]
+                next(iterator)
+            case "--name":
+                name = sys.argv[i + 2]
+                next(iterator)
+            case _:
+                start_cmd = i
+                break
+
+    if i is None:
+        raise ValueError("No command specified.")
+
+    command = sys.argv[start_cmd + 1:]
+
+    name = name or command[0].split("/")[-1]
+
+    return command, name, logo, open
+
+
+def assert_single_instance(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def send_open_command(socket):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(socket)
+        client.sendall(b"open_tui")
+
+
+def toggle_tui(master, only_open=False):
+    global term_pid
 
     if term_pid != -1:
         try:
@@ -84,7 +112,7 @@ def toggle_discordo(only_open=False):
                 "footclient",
                 "sh",
                 "-c",
-                f"{sys.executable} /home/goppe-struyck/.config/discordo/bridge.py {path}; sleep 10s"
+                f"{sys.executable} {os.path.dirname(os.path.abspath(__file__))}/bridge.py {path}"
             ]).pid
 
             # Wait for the bridge to connect.
@@ -97,14 +125,14 @@ def toggle_discordo(only_open=False):
             server.close()
 
 
-def ipc_server():
+def ipc_server(socket_path):
     try:
-        os.unlink(SOCKET)
+        os.unlink(socket_path)
     except FileNotFoundError:
         pass
 
     with socket.socket(socket.AF_UNIX) as server:
-        server.bind(SOCKET)
+        server.bind(socket_path)
         server.listen()
 
         while True:
@@ -113,35 +141,69 @@ def ipc_server():
             with conn:
                 command = conn.recv(1024)
 
-                if command == b"open_discordo":
-                    toggle_discordo(True)
+                if command == b"open_tui":
+                    toggle_tui(True)
 
 
-threading.Thread(target=ipc_server, daemon=True).start()
+def run_with_pty(command):
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execvp(command[0], command)
+
+    return pid, master
 
 
-def cleanup():
-    global pid, master
-
+def cleanup(master, pid):
     os.kill(pid, 15)
     os.close(master)
 
 
-app = QApplication(sys.argv)
-app.setQuitOnLastWindowClosed(False)
+def run_system_tray_app(logo, name, cleanup, activated):
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
 
-tray = QSystemTrayIcon(QIcon(logo), app)
-tray.setToolTip("Discordo")
-tray.activated.connect(on_activated)
-tray.destroyed.connect(cleanup)
+    if logo is not None:
+        tray = QSystemTrayIcon(QIcon(logo), app)
+    else:
+        tray = QSystemTrayIcon(app)
 
-# Right-click menu
-menu = QMenu()
-quit_action = menu.addAction("Quit")
-quit_action.triggered.connect(app.quit)
-tray.setContextMenu(menu)
+    tray.setToolTip(name)
+    tray.activated.connect(activated)
+    tray.destroyed.connect(cleanup)
 
-toggle_discordo(True)
+    # Right-click menu
+    menu = QMenu()
+    quit_action = menu.addAction("Quit")
+    quit_action.triggered.connect(app.quit)
+    tray.setContextMenu(menu)
 
-tray.show()
-sys.exit(app.exec_())
+    tray.show()
+    sys.exit(app.exec_())
+
+
+command, name, logo, open_tui = parse_args()
+
+socket_path = f"/tmp/{name}-tray.sock"
+lock = open(f"/tmp/{name}-tray.lock", "w")
+
+if not assert_single_instance(lock):
+    if open_tui:
+        send_open_command(socket_path)
+    sys.exit(0)
+
+
+pid, master = run_with_pty(command)
+
+term_pid = -1
+
+if open_tui:
+    toggle_tui(master, True)
+
+threading.Thread(target=lambda: ipc_server(socket_path), daemon=True).start()
+
+run_system_tray_app(
+    logo,
+    name,
+    lambda: cleanup(master, pid),
+    lambda: toggle_tui(master)
+)

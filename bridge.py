@@ -8,10 +8,7 @@ import signal
 import fcntl
 import termios
 import tty
-import struct
 import threading
-import signal
-
 
 path = sys.argv[1]
 
@@ -40,6 +37,7 @@ master = fds[0]
 # Save and configure the terminal.
 old = termios.tcgetattr(0)
 tty.setraw(1)
+
 
 def resize(*_):
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
