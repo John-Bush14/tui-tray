@@ -105,9 +105,9 @@ def open_terminal_with_bridge(terminal, path):
     cur_dir = os.path.dirname(os.path.abspath(__file__))
     term_pid = subprocess.Popen([
         terminal,
-        "sh",
-        "-c",
-        f"{sys.executable} {cur_dir}/bridge.py {path}"
+        sys.executable,
+        f"{cur_dir}/bridge.py",
+        path
     ]).pid
 
 
@@ -206,7 +206,6 @@ if not assert_single_instance(lock):
     if args.open:
         send_open_command(socket_path)
     sys.exit(0)
-
 
 pid, master = run_with_pty(args.command)
 
