@@ -93,7 +93,7 @@ def send_fd(sock, fd):
 def try_force_refresh(master):
     size = struct.pack("HHHH", 100, 100, 0, 0)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
-    os.write(master, b"\x0c")
+    os.write(master, b"\0")
 
 
 def open_terminal_with_bridge(terminal, path):

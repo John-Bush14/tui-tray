@@ -6,7 +6,10 @@ import select
 import signal
 import fcntl
 import termios
+import threading
 import tty
+import time
+import struct
 
 path = sys.argv[1]
 
@@ -39,7 +42,6 @@ tty.setraw(1)
 def resize(*_):
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
-    os.write(master, b"\x0c")
 
 
 signal.signal(signal.SIGWINCH, resize)
@@ -51,6 +53,17 @@ def write_all(fd, data):
         n = os.write(fd, data)
         data = data[n:]
 
+
+def force_refresh():
+    size = fcntl.ioctl(master, termios.TIOCGWINSZ, b"\0" * 8)
+    r, c = struct.unpack("HH", size[:4])
+    size = struct.pack("HHHH", r - 1, c, 0, 0)
+    fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+    time.sleep(0.05)
+    resize()
+
+
+threading.Thread(target=force_refresh, daemon=True).start()
 
 try:
     while True:
