@@ -25,36 +25,35 @@ def on_activated(reason):
         toggle_tui()
 
 
-def parse_args():
-    open = False
-    logo = None
-    name = None
+class Arguments:
+    def __init__(self):
+        self.open = False
+        self.logo = None
+        self.name = None
+        self.terminal = "xdg-terminal-exec"
 
-    iterator = enumerate(sys.argv[1:])
+        args = enumerate(sys.argv[1:])
 
-    while True:
-        i, arg = next(iterator, (None, None))
-        match arg:
-            case "--open":
-                open = True
-            case "--logo":
-                logo = sys.argv[i + 2]
-                next(iterator)
-            case "--name":
-                name = sys.argv[i + 2]
-                next(iterator)
-            case _:
-                start_cmd = i
-                break
+        while True:
+            i, arg = next(args, (None, None))
+            match arg:
+                case "--open":
+                    self.open = True
+                case "--logo":
+                    i, self.logo = next(args)
+                case "--name":
+                    i, self.name = next(args)
+                case "--terminal":
+                    i, self.terminal = next(args)
+                case _:
+                    start_cmd = i
+                    break
 
-    if i is None:
-        raise ValueError("No command specified.")
+        if i is None:
+            raise ValueError("No command specified.")
 
-    command = sys.argv[start_cmd + 1:]
-
-    name = name or command[0].split("/")[-1]
-
-    return command, name, logo, open
+        self.command = sys.argv[start_cmd + 1:]
+        self.name = self.name or self.command[0].split("/")[-1]
 
 
 def assert_single_instance(lock):
@@ -71,7 +70,7 @@ def send_open_command(socket):
         client.sendall(b"open_tui")
 
 
-def toggle_tui(master, only_open=False):
+def toggle_tui(master, terminal, only_open=False):
     global term_pid
 
     if term_pid != -1:
@@ -107,12 +106,14 @@ def toggle_tui(master, only_open=False):
         server.settimeout(15)
 
         try:
+            cur_dir = os.path.dirname(os.path.abspath(__file__))
+
             # Open a new Foot window.
             term_pid = subprocess.Popen([
-                "footclient",
+                terminal,
                 "sh",
                 "-c",
-                f"{sys.executable} {os.path.dirname(os.path.abspath(__file__))}/bridge.py {path}"
+                f"{sys.executable} {cur_dir}/bridge.py {path}"
             ]).pid
 
             # Wait for the bridge to connect.
@@ -125,7 +126,7 @@ def toggle_tui(master, only_open=False):
             server.close()
 
 
-def ipc_server(socket_path):
+def ipc_server(socket_path, open_tui):
     try:
         os.unlink(socket_path)
     except FileNotFoundError:
@@ -142,7 +143,7 @@ def ipc_server(socket_path):
                 command = conn.recv(1024)
 
                 if command == b"open_tui":
-                    toggle_tui(True)
+                    open_tui()
 
 
 def run_with_pty(command):
@@ -181,29 +182,35 @@ def run_system_tray_app(logo, name, cleanup, activated):
     sys.exit(app.exec_())
 
 
-command, name, logo, open_tui = parse_args()
+args = Arguments()
 
-socket_path = f"/tmp/{name}-tray.sock"
-lock = open(f"/tmp/{name}-tray.lock", "w")
+socket_path = f"/tmp/{args.name}-tray.sock"
+lock = open(f"/tmp/{args.name}-tray.lock", "w")
 
 if not assert_single_instance(lock):
-    if open_tui:
+    if args.open:
         send_open_command(socket_path)
     sys.exit(0)
 
 
-pid, master = run_with_pty(command)
+pid, master = run_with_pty(args.command)
 
 term_pid = -1
 
-if open_tui:
-    toggle_tui(master, True)
+if args.open:
+    toggle_tui(master, args.terminal, True)
 
-threading.Thread(target=lambda: ipc_server(socket_path), daemon=True).start()
+threading.Thread(
+    target=lambda: ipc_server(
+        socket_path,
+        lambda: toggle_tui(master, args.terminal, True)
+    ),
+    daemon=True
+).start()
 
 run_system_tray_app(
-    logo,
-    name,
+    args.logo,
+    args.name,
     lambda: cleanup(master, pid),
-    lambda: toggle_tui(master)
+    lambda: toggle_tui(master, args.terminal)
 )
