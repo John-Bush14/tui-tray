@@ -1,0 +1,91 @@
+import os
+import sys
+import socket
+import array
+import select
+import time
+import signal
+import fcntl
+import termios
+import tty
+import struct
+import threading
+import signal
+
+
+path = sys.argv[1]
+
+# Connect to the application's Unix socket.
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(path)
+
+# Receive the PTY master FD.
+fds = array.array("i")
+msg, ancdata, flags, addr = sock.recvmsg(
+    1, socket.CMSG_SPACE(fds.itemsize)
+)
+
+for level, typ, data in ancdata:
+    if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+        fds.frombytes(data[:fds.itemsize])
+        break
+
+sock.close()
+
+if not fds:
+    raise RuntimeError("Failed to receive PTY master FD")
+
+master = fds[0]
+
+# Save and configure the terminal.
+old = termios.tcgetattr(0)
+tty.setraw(1)
+
+def resize(*_):
+    size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
+    fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+
+signal.signal(signal.SIGWINCH, resize)
+resize()
+
+def write_all(fd, data):
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
+foreground = os.tcgetpgrp(master)
+os.killpg(foreground, signal.SIGWINCH)
+
+def refreshings():
+    for _ in range(10):
+        os.write(master, b"\x0c")
+        time.sleep(0.1)
+
+
+threading.Thread(target=refreshings).start()
+
+try:
+    while True:
+        ready, _, _ = select.select([0, master], [], [])
+
+        if 0 in ready:
+            data = os.read(0, 4096)
+            if not data:
+                break
+            write_all(master, data)
+
+        if master in ready:
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                break
+
+            if not data:
+                break
+
+            write_all(1, data)
+
+finally:
+    termios.tcsetattr(0, termios.TCSADRAIN, old)
+    os.close(master)
