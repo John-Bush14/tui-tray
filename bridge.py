@@ -3,12 +3,10 @@ import sys
 import socket
 import array
 import select
-import time
 import signal
 import fcntl
 import termios
 import tty
-import threading
 
 path = sys.argv[1]
 
@@ -34,7 +32,6 @@ if not fds:
 
 master = fds[0]
 
-# Save and configure the terminal.
 old = termios.tcgetattr(0)
 tty.setraw(1)
 
@@ -42,26 +39,18 @@ tty.setraw(1)
 def resize(*_):
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+    os.write(master, b"\x0c")
+
 
 signal.signal(signal.SIGWINCH, resize)
 resize()
+
 
 def write_all(fd, data):
     while data:
         n = os.write(fd, data)
         data = data[n:]
 
-
-foreground = os.tcgetpgrp(master)
-os.killpg(foreground, signal.SIGWINCH)
-
-def refreshings():
-    for _ in range(10):
-        os.write(master, b"\x0c")
-        time.sleep(0.1)
-
-
-threading.Thread(target=refreshings).start()
 
 try:
     while True:

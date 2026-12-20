@@ -12,7 +12,6 @@ import tempfile
 import fcntl
 import termios
 import struct
-import signal
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 from PyQt5.QtGui import QIcon
 
@@ -94,8 +93,6 @@ def send_fd(sock, fd):
 def try_force_refresh(master):
     size = struct.pack("HHHH", 100, 100, 0, 0)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
-    foreground = os.tcgetpgrp(master)
-    os.killpg(foreground, signal.SIGWINCH)
     os.write(master, b"\x0c")
 
 
