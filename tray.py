@@ -64,63 +64,81 @@ def assert_single_instance(lock):
         return False
 
 
-def send_open_command(socket):
+def send_open_command(socket_path):
     with socket.socket(socket.AF_UNIX) as client:
-        client.connect(socket)
+        client.connect(socket_path)
         client.sendall(b"open_tui")
 
 
-def toggle_tui(master, terminal, only_open=False):
+def terminal_is_alive():
     global term_pid
 
     if term_pid != -1:
         try:
-            if psutil.Process(term_pid).status() != psutil.STATUS_ZOMBIE:
-                if not only_open:
-                    os.kill(term_pid, 15)
-                    term_pid = -1
-                return
+            return psutil.Process(term_pid).status() != psutil.STATUS_ZOMBIE
         finally:
             pass
 
-    def send_fd(sock, fd):
-        fds = array.array("i", [fd])
-        sock.sendmsg([
-            b"x"
-        ], [
-            (socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)
-        ])
+    return False
 
+
+def send_fd(sock, fd):
+    fds = array.array("i", [fd])
+    sock.sendmsg([
+        b"x"
+    ], [
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)
+    ])
+
+
+def try_force_refresh(master):
     size = struct.pack("HHHH", 100, 100, 0, 0)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
     foreground = os.tcgetpgrp(master)
     os.killpg(foreground, signal.SIGWINCH)
     os.write(master, b"\x0c")
 
+
+def open_terminal_with_bridge(terminal, path):
+    global term_pid
+
+    cur_dir = os.path.dirname(os.path.abspath(__file__))
+    term_pid = subprocess.Popen([
+        terminal,
+        "sh",
+        "-c",
+        f"{sys.executable} {cur_dir}/bridge.py {path}"
+    ]).pid
+
+
+def open_fd_server(path):
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(1)
+    server.settimeout(15)
+    return server
+
+
+def toggle_tui(master, terminal, only_open=False):
+    if terminal_is_alive():
+        if not only_open:
+            global term_pid
+            os.kill(term_pid, 15)
+
+        return
+
+    try_force_refresh(master)
+
     # Create a Unix-domain socket for FD transfer.
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "pty.sock")
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(path)
-        server.listen(1)
-        server.settimeout(15)
+        server = open_fd_server(path)
 
         try:
-            cur_dir = os.path.dirname(os.path.abspath(__file__))
+            open_terminal_with_bridge(terminal, path)
 
-            # Open a new Foot window.
-            term_pid = subprocess.Popen([
-                terminal,
-                "sh",
-                "-c",
-                f"{sys.executable} {cur_dir}/bridge.py {path}"
-            ]).pid
-
-            # Wait for the bridge to connect.
             conn, _ = server.accept()
-
-            with conn:
-                send_fd(conn, master)
+            send_fd(conn, master)
 
         finally:
             server.close()
@@ -139,11 +157,8 @@ def ipc_server(socket_path, open_tui):
         while True:
             conn, _ = server.accept()
 
-            with conn:
-                command = conn.recv(1024)
-
-                if command == b"open_tui":
-                    open_tui()
+            if conn.recv(1024) == b"open_tui":
+                open_tui()
 
 
 def run_with_pty(command):
