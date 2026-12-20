@@ -42,6 +42,7 @@ tty.setraw(1)
 def resize(*_):
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
     fcntl.ioctl(master, termios.TIOCSWINSZ, size)
+    os.write(master, b"\0")
 
 
 signal.signal(signal.SIGWINCH, resize)
