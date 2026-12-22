@@ -9,6 +9,7 @@ import array
 import threading
 import psutil
 import tempfile
+import select
 import fcntl
 import termios
 import struct
@@ -19,16 +20,12 @@ if __name__ != "__main__":
     raise ImportError("This module is not meant to be imported.")
 
 
-def on_activated(reason):
-    if reason == QSystemTrayIcon.Trigger:
-        toggle_tui()
-
-
 class Arguments:
     def __init__(self):
         self.open = False
         self.logo = None
         self.name = None
+        self.keep_draining = False
         self.terminal = "xdg-terminal-exec"
 
         args = enumerate(sys.argv[1:])
@@ -44,6 +41,8 @@ class Arguments:
                     i, self.name = next(args)
                 case "--terminal":
                     i, self.terminal = next(args)
+                case "--keep-draining":
+                    self.keep_draining = True
                 case _:
                     start_cmd = i
                     break
@@ -75,7 +74,7 @@ def terminal_is_alive():
     if term_pid != -1:
         try:
             return psutil.Process(term_pid).status() != psutil.STATUS_ZOMBIE
-        finally:
+        except psutil.NoSuchProcess:
             pass
 
     return False
@@ -96,16 +95,36 @@ def try_force_refresh(master):
     os.write(master, b"\0")
 
 
-def open_terminal_with_bridge(terminal, path):
+def on_term_exit(master, keep_draining):
+    global term_pid
+
+    os.waitpid(term_pid, 0)
+
+    try_force_refresh(master)
+
+    if keep_draining:
+        term_pid = -1
+        while term_pid == -1:
+            ready, _, _ = select.select([master], [], [])
+
+            if term_pid == -1 and master in ready:
+                os.read(master, 4096)
+
+
+def open_terminal_with_bridge(args, path):
     global term_pid
 
     cur_dir = os.path.dirname(os.path.abspath(__file__))
     term_pid = subprocess.Popen([
-        terminal,
+        args.terminal,
         sys.executable,
         f"{cur_dir}/bridge.py",
         path
     ]).pid
+
+    threading.Thread(
+        target=lambda: on_term_exit(master, args.keep_draining)
+    ).start()
 
 
 def open_fd_server(path):
@@ -116,7 +135,7 @@ def open_fd_server(path):
     return server
 
 
-def toggle_tui(master, terminal, only_open=False):
+def toggle_tui(master, args, only_open=False):
     if terminal_is_alive():
         if not only_open:
             global term_pid
@@ -124,15 +143,12 @@ def toggle_tui(master, terminal, only_open=False):
 
         return
 
-    try_force_refresh(master)
-
-    # Create a Unix-domain socket for FD transfer.
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "pty.sock")
         server = open_fd_server(path)
 
         try:
-            open_terminal_with_bridge(terminal, path)
+            open_terminal_with_bridge(args, path)
 
             conn, _ = server.accept()
             send_fd(conn, master)
@@ -209,12 +225,12 @@ pid, master = run_with_pty(args.command)
 term_pid = -1
 
 if args.open:
-    toggle_tui(master, args.terminal, True)
+    toggle_tui(master, args, True)
 
 threading.Thread(
     target=lambda: ipc_server(
         socket_path,
-        lambda: toggle_tui(master, args.terminal, True)
+        lambda: toggle_tui(master, args, True)
     ),
     daemon=True
 ).start()
@@ -223,5 +239,5 @@ run_system_tray_app(
     args.logo,
     args.name,
     lambda: cleanup(master, pid),
-    lambda: toggle_tui(master, args.terminal)
+    lambda: toggle_tui(master, args)
 )

@@ -11,9 +11,10 @@ tui-tray [OPTIONS] [..TUI_COMMAND]
 | Option | Description |
 |--------|-------------|
 | `--name` | Name of the tray entry |
-| `--icon` | Path to the icon file |
+| `--logo` | Path to the logo image file |
 | `--terminal` | Terminal emulator to use |
 | `--open` | Opens the TUI if not yet opened |
+| `--keep-draining` | Keeps reading from the TUI even if it's closed |
 
 ## Tray entry behaviour
 Left-clicking will toggle the TUI window showing or hiding and right-clicking will show a menu with the option to quit the background process.
