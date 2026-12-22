@@ -98,6 +98,7 @@ def on_term_exit(master, keep_draining, pid):
     if not is_alive(pid):
         global app
         app.quit()
+        os.close(master)
         sys.exit(0)
 
     try_force_refresh(master)
@@ -184,8 +185,13 @@ def run_with_pty(command):
 
 
 def cleanup(master, pid):
+    global term_pid, app
+    app.quit()
+
+    if term_pid != -1 and is_alive(term_pid):
+        os.kill(term_pid, 15)
+
     os.kill(pid, 15)
-    os.close(master)
 
 
 def run_system_tray_app(logo, name, cleanup, activated):
@@ -201,12 +207,11 @@ def run_system_tray_app(logo, name, cleanup, activated):
 
     tray.setToolTip(name)
     tray.activated.connect(activated)
-    tray.destroyed.connect(cleanup)
 
     # Right-click menu
     menu = QMenu()
     quit_action = menu.addAction("Quit")
-    quit_action.triggered.connect(app.quit)
+    quit_action.triggered.connect(cleanup)
     tray.setContextMenu(menu)
 
     tray.show()
