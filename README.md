@@ -18,3 +18,5 @@ tui-tray [OPTIONS] [..TUI_COMMAND]
 
 ## Tray entry behaviour
 Left-clicking will toggle the TUI window showing or hiding and right-clicking will show a menu with the option to quit the background process.
+
+Closing the TUI with for example ctrl+c will also close the tray entry, but closing the terminal will not close the background process or tray entry.

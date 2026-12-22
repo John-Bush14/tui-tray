@@ -68,16 +68,11 @@ def send_open_command(socket_path):
         client.sendall(b"open_tui")
 
 
-def terminal_is_alive():
-    global term_pid
-
-    if term_pid != -1:
-        try:
-            return psutil.Process(term_pid).status() != psutil.STATUS_ZOMBIE
-        except psutil.NoSuchProcess:
-            pass
-
-    return False
+def is_alive(pid):
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
 
 
 def send_fd(sock, fd):
@@ -95,10 +90,15 @@ def try_force_refresh(master):
     os.write(master, b"\0")
 
 
-def on_term_exit(master, keep_draining):
+def on_term_exit(master, keep_draining, pid):
     global term_pid
 
     os.waitpid(term_pid, 0)
+
+    if not is_alive(pid):
+        global app
+        app.quit()
+        sys.exit(0)
 
     try_force_refresh(master)
 
@@ -111,7 +111,7 @@ def on_term_exit(master, keep_draining):
                 os.read(master, 4096)
 
 
-def open_terminal_with_bridge(args, path):
+def open_terminal_with_bridge(args, path, pid):
     global term_pid
 
     cur_dir = os.path.dirname(os.path.abspath(__file__))
@@ -123,7 +123,7 @@ def open_terminal_with_bridge(args, path):
     ]).pid
 
     threading.Thread(
-        target=lambda: on_term_exit(master, args.keep_draining)
+        target=lambda: on_term_exit(master, args.keep_draining, pid)
     ).start()
 
 
@@ -135,10 +135,11 @@ def open_fd_server(path):
     return server
 
 
-def toggle_tui(master, args, only_open=False):
-    if terminal_is_alive():
+def toggle_tui(master, args, pid, only_open=False):
+    global term_pid
+
+    if term_pid != -1 and is_alive(term_pid):
         if not only_open:
-            global term_pid
             os.kill(term_pid, 15)
 
         return
@@ -148,7 +149,7 @@ def toggle_tui(master, args, only_open=False):
         server = open_fd_server(path)
 
         try:
-            open_terminal_with_bridge(args, path)
+            open_terminal_with_bridge(args, path, pid)
 
             conn, _ = server.accept()
             send_fd(conn, master)
@@ -188,6 +189,8 @@ def cleanup(master, pid):
 
 
 def run_system_tray_app(logo, name, cleanup, activated):
+    global app
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
@@ -225,12 +228,12 @@ pid, master = run_with_pty(args.command)
 term_pid = -1
 
 if args.open:
-    toggle_tui(master, args, True)
+    toggle_tui(master, args, pid, True)
 
 threading.Thread(
     target=lambda: ipc_server(
         socket_path,
-        lambda: toggle_tui(master, args, True)
+        lambda: toggle_tui(master, args, pid, True)
     ),
     daemon=True
 ).start()
@@ -239,5 +242,5 @@ run_system_tray_app(
     args.logo,
     args.name,
     lambda: cleanup(master, pid),
-    lambda: toggle_tui(master, args)
+    lambda: toggle_tui(master, args, pid)
 )
