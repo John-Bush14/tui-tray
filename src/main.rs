@@ -1,29 +1,30 @@
 use clap::Parser;
 use crossbeam_channel::{Receiver, Sender, select};
-use image::{Rgba, RgbaImage, imageops};
+use image::imageops;
 use nix::{
-    libc, sys::{
-        signal::{Signal as PsSignal, kill}, socket::{ControlMessage, MsgFlags, sendmsg}, wait::{WaitPidFlag, WaitStatus, waitpid},
-    }, unistd::Pid,
+    sys::{
+        signal::{Signal as PsSignal, kill},
+        socket::{ControlMessage, MsgFlags, sendmsg},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
+    },
+    unistd::Pid,
 };
 use pty::fork::{Fork, Master};
 use std::{
     fs::{self, File, TryLockError},
-    io::{self, ErrorKind, IoSlice, Write},
-    mem::DropGuard,
+    io::{self, IoSlice},
     net::Shutdown,
     os::{
         fd::AsRawFd,
         unix::{
-            net::{UnixDatagram, UnixListener, UnixStream},
+            net::{UnixDatagram, UnixListener},
             process::CommandExt,
         },
     },
     path::PathBuf,
-    process::{Child, Command},
+    process::Command,
     sync::atomic::{AtomicI32, Ordering},
-    thread::{Scope, Thread, sleep},
-    time::Duration,
+    thread::Scope,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -90,7 +91,10 @@ fn ps_is_alive(pid: Pid) -> bool {
     match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
         Ok(WaitStatus::StillAlive) => true,
         Ok(_) => false,
-        Err(e) => panic!("Unexpected error while checking if process is alive: {:?}", e),
+        Err(e) => panic!(
+            "Unexpected error while checking if process is alive: {:?}",
+            e
+        ),
     }
 }
 
@@ -190,8 +194,11 @@ impl<'a> Context<'a> {
             self.term.store(-1, Ordering::Release);
 
             if !ps_is_alive(self.tui_pid) {
-                self.systray_quit.send(()).expect("Failed to send quit signal to systray thread");
-                self.send_signal(QUIT).expect("Failed to send quit signal to socket server");
+                self.systray_quit
+                    .send(())
+                    .expect("Failed to send quit signal to systray thread");
+                self.send_signal(QUIT)
+                    .expect("Failed to send quit signal to socket server");
             }
         });
 
