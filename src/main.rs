@@ -1,13 +1,10 @@
 use clap::Parser;
-use crossbeam_channel::select;
+use crossbeam_channel::{Receiver, Sender, select};
 use image::{Rgba, RgbaImage, imageops};
 use nix::{
-    libc,
-    sys::{
-        signal::{Signal, kill},
-        socket::{ControlMessage, MsgFlags, sendmsg},
-    },
-    unistd::Pid,
+    libc, sys::{
+        signal::{Signal as PsSignal, kill}, socket::{ControlMessage, MsgFlags, sendmsg}, wait::{WaitPidFlag, WaitStatus, waitpid},
+    }, unistd::Pid,
 };
 use pty::fork::{Fork, Master};
 use std::{
@@ -89,6 +86,14 @@ fn send_signal(socket_path: &str, signal: [u8; 1]) -> io::Result<()> {
     Ok(())
 }
 
+fn ps_is_alive(pid: Pid) -> bool {
+    match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+        Ok(WaitStatus::StillAlive) => true,
+        Ok(_) => false,
+        Err(e) => panic!("Unexpected error while checking if process is alive: {:?}", e),
+    }
+}
+
 fn send_fd(socket: &UnixListener, fd: i32) {
     let (stream, _) = socket
         .accept()
@@ -138,16 +143,22 @@ struct Context<'a> {
     term: &'a AtomicI32,
     master: &'a Master,
     socket_path: &'a str,
+    tui_pid: Pid,
+    systray_quit: Sender<()>,
 }
 
 impl<'a> Context<'a> {
-    fn cleanup(&self, pid: Pid) {
-        kill(pid, Signal::SIGTERM).expect("Failed to send SIGTERM to tui process");
+    fn cleanup(&self) {
+        match kill(self.tui_pid, PsSignal::SIGTERM) {
+            Ok(_) => (),
+            Err(nix::errno::Errno::ESRCH) => (),
+            Err(e) => panic!("Unexpected error while trying to kill tui process: {:?}", e),
+        };
 
         let term = self.term.load(Ordering::Acquire);
         println!("Cleaning up terminal process with pid: {}", term);
         if term != -1 {
-            kill(Pid::from_raw(term), Signal::SIGTERM)
+            kill(Pid::from_raw(term), PsSignal::SIGTERM)
                 .expect("Failed to send SIGTERM to terminal process");
         }
 
@@ -177,6 +188,11 @@ impl<'a> Context<'a> {
             term.wait().expect("Failed to wait for terminal process");
 
             self.term.store(-1, Ordering::Release);
+
+            if !ps_is_alive(self.tui_pid) {
+                self.systray_quit.send(()).expect("Failed to send quit signal to systray thread");
+                self.send_signal(QUIT).expect("Failed to send quit signal to socket server");
+            }
         });
 
         send_fd(&socket, self.master.as_raw_fd());
@@ -187,14 +203,14 @@ impl<'a> Context<'a> {
             .term
             .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
         {
-            kill(Pid::from_raw(term), Signal::SIGTERM)
+            kill(Pid::from_raw(term), PsSignal::SIGTERM)
                 .expect("Failed to send SIGTERM to terminal process");
         } else {
             self.show_terminal_unchecked(scope);
         }
     }
 
-    fn systray_entry(&'a self, scope: &'a Scope<'a, '_>) {
+    fn systray_entry(&'a self, scope: &'a Scope<'a, '_>, rx: Receiver<()>) {
         let menu = Menu::new();
         let quit = MenuItem::new("Quit", true, None);
         menu.append(&quit).unwrap();
@@ -219,6 +235,10 @@ impl<'a> Context<'a> {
                     if let Ok(TrayIconEvent::Click { .. }) = event {
                         self.toggle_terminal(scope)
                     }
+                }
+                recv(rx) -> res => {
+                    res.expect("Failed to receive quit signal from socket server");
+                    break;
                 }
             }
         }
@@ -281,6 +301,7 @@ fn main() {
         unreachable!()
     };
 
+    let (tx, rx) = crossbeam_channel::bounded::<()>(1);
     let term = AtomicI32::new(-1);
 
     let ctx = Context {
@@ -288,6 +309,8 @@ fn main() {
         term: &term,
         master: &master,
         socket_path: &socket_path,
+        tui_pid: Pid::from_raw(pid),
+        systray_quit: tx,
     };
 
     std::thread::scope(|scope| {
@@ -295,10 +318,10 @@ fn main() {
             ctx.show_terminal_unchecked(scope);
         }
 
-        scope.spawn(|| ctx.systray_entry(scope));
+        scope.spawn(|| ctx.systray_entry(scope, rx));
 
         ctx.socket_server(scope);
 
-        ctx.cleanup(Pid::from_raw(pid));
+        ctx.cleanup();
     });
 }
