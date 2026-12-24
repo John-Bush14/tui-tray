@@ -28,7 +28,10 @@ use std::{
     thread::{Scope, Thread, sleep},
     time::Duration,
 };
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent, menu::{Menu, MenuEvent, MenuItem}};
+use tray_icon::{
+    Icon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
+};
 
 const OPEN: [u8; 1] = *b"O";
 const QUIT: [u8; 1] = *b"Q";
@@ -82,116 +85,156 @@ fn run_with_pty(command: &str) -> pty::fork::Result<Fork> {
     }
 }
 
-fn show_terminal<'a, 'env>(
-    args: &Args,
-    master: &Master,
-    term_pid: &'env AtomicI32,
-    scope: &'a Scope<'a, 'env>,
-) {
-    let tempdir = tempfile::tempdir().expect("Failed to create temporary directory");
-    let path = tempdir.path().join("socket");
-
-    let socket = UnixListener::bind(&path).expect("Failed to connect to temporary file");
-
-    let mut term = Command::new(args.terminal.as_deref().unwrap_or("xdg-terminal-exec"))
-        .arg("python3")
-        .arg("/home/goppe-struyck/Documents/tui-tray/bridge.py")
-        .arg(&path)
-        .spawn()
-        .expect("Failed to spawn terminal process");
-
-    term_pid.store(term.id() as i32, Ordering::Release);
-
-    scope.spawn(move || {
-        term.wait().expect("Failed to wait for terminal process");
-
-        term_pid.store(-1, Ordering::Release);
-    });
-
-    let (stream, _) = socket
-        .accept()
-        .expect("Failed to accept connection on Unix socket");
-
-    let data = *b"F";
-    let iov = [IoSlice::new(&data)];
-    let cmsg = [ControlMessage::ScmRights(&[master.as_raw_fd()])];
-    let n = sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)
-        .expect("Failed to send file descriptor");
-    assert_eq!(n, data.len(), "Failed to send all data");
-    stream
-        .shutdown(Shutdown::Both)
-        .expect("Failed to shutdown stream");
+struct Context<'a> {
+    args: &'a Args,
+    term: &'a AtomicI32,
+    master: &'a Master,
+    socket_path: &'a str,
 }
 
-fn socket_server(socket_path: &str, mut open_terminal: impl FnMut()) {
-    match fs::remove_file(socket_path) {
-        Ok(_) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => panic!("IO error while trying to remove socket path {e}"),
-    };
-    let socket = UnixDatagram::bind(socket_path).expect("Failed to bind to socket");
+impl<'a> Context<'a> {
+    fn cleanup(self, pid: Pid) {
+        kill(pid, Signal::SIGTERM).expect("Failed to send SIGTERM to tui process");
 
-    loop {
-        let mut buf = [0u8; 1];
-        socket
-            .recv(&mut buf)
-            .expect("Failed to receive message from socket");
-
-        match buf {
-            OPEN => open_terminal(),
-            QUIT => break,
-            _ => eprintln!("Received unknown message: {:?}", buf),
+        let term = self.term.load(Ordering::Acquire);
+        if term != -1 {
+            kill(Pid::from_raw(term), Signal::SIGTERM)
+                .expect("Failed to send SIGTERM to terminal process");
         }
-    }
-}
 
-fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce()) {
-    // Create right-click menu
-    let menu = Menu::new();
-    let quit = MenuItem::new("Quit", true, None);
-    menu.append(&quit).unwrap();
-
-    // Create tray icon
-    let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu));
-
-    if let Some(icon_path) = &args.icon {
-        let icon = image::open(icon_path)
-            .expect("Failed to open icon image")
-            .into_rgba8();
-
-        let icon = imageops::resize(&icon, 64, 64, imageops::FilterType::Lanczos3);
-        builder = builder
-            .with_icon(Icon::from_rgba(icon.into_raw(), 64, 64).expect("Failed to create icon"));
+        fs::remove_file(self.socket_path).expect("Failed to remove socket file");
     }
 
-    if let Some(name) = &args.name {
-        builder = builder.with_tooltip(name);
+    fn send_signal(&self, signal: [u8; 1]) -> io::Result<()> {
+        send_signal(self.socket_path, signal)
     }
 
-    let _tray = builder.build().expect("Failed to create tray icon");
+    fn show_terminal_unchecked(&'a self, scope: &'a Scope<'a, '_>) {
+        let tempdir = tempfile::tempdir().expect("Failed to create temporary directory");
+        let path = tempdir.path().join("socket");
 
-    let menu_channel = MenuEvent::receiver();
-    let tray_channel = TrayIconEvent::receiver();
+        let socket = UnixListener::bind(&path).expect("Failed to connect to temporary file");
 
-    loop {
-        select! {
-            recv(menu_channel) -> event => {
-                if let Ok(event) = event
-                    && event.id == quit.id()
-                {
-                    break;
-                }
-            }
+        let mut term = Command::new(self.args.terminal.as_deref().unwrap_or("xdg-terminal-exec"))
+            .arg("python3")
+            .arg("/home/goppe-struyck/Documents/tui-tray/bridge.py")
+            .arg(&path)
+            .spawn()
+            .expect("Failed to spawn terminal process");
 
-            recv(tray_channel) -> event => {
-                if let Ok(tray_icon::TrayIconEvent::Click { .. }) = event {
-                    open_terminal();
-                }
-            }
+        self.term.store(term.id() as i32, Ordering::Release);
+
+        scope.spawn(move || {
+            term.wait().expect("Failed to wait for terminal process");
+
+            self.term.store(-1, Ordering::Release);
+        });
+
+        let (stream, _) = socket
+            .accept()
+            .expect("Failed to accept connection on Unix socket");
+
+        let data = *b"F";
+        let iov = [IoSlice::new(&data)];
+        let cmsg = [ControlMessage::ScmRights(&[self.master.as_raw_fd()])];
+        let n = sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)
+            .expect("Failed to send file descriptor");
+        assert_eq!(n, data.len(), "Failed to send all data");
+        stream
+            .shutdown(Shutdown::Both)
+            .expect("Failed to shutdown stream");
+    }
+
+    fn show_terminal(&'a self, scope: &'a Scope<'a, '_>) {
+        if let Err(term) = self
+            .term
+            .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+        {
+            kill(Pid::from_raw(term), Signal::SIGTERM)
+                .expect("Failed to send SIGTERM to terminal process");
+        } else {
+            self.show_terminal_unchecked(scope);
         }
     }
 
-    cleanup()
+    fn systray_entry(&'a self, scope: &'a Scope<'a, '_>) {
+        // Create right-click menu
+        let menu = Menu::new();
+        let quit = MenuItem::new("Quit", true, None);
+        menu.append(&quit).unwrap();
+
+        // Create tray icon
+        let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu));
+
+        if let Some(icon_path) = &self.args.icon {
+            let icon = image::open(icon_path)
+                .expect("Failed to open icon image")
+                .into_rgba8();
+
+            let icon = imageops::resize(&icon, 64, 64, imageops::FilterType::Lanczos3);
+            builder = builder.with_icon(
+                Icon::from_rgba(icon.into_raw(), 64, 64).expect("Failed to create icon"),
+            );
+        }
+
+        if let Some(name) = &self.args.name {
+            builder = builder.with_tooltip(name);
+        }
+
+        let _tray = builder.build().expect("Failed to create tray icon");
+
+        let menu_channel = MenuEvent::receiver();
+        let tray_channel = TrayIconEvent::receiver();
+
+        loop {
+            select! {
+                recv(menu_channel) -> event => {
+                    if let Ok(event) = event
+                        && event.id == quit.id()
+                    {
+                        break;
+                    }
+                }
+                recv(tray_channel) -> event => {
+                    if let Ok(TrayIconEvent::Click { .. }) = event {
+                        self.show_terminal(scope)
+                    }
+                }
+            }
+        }
+
+        self.send_signal(QUIT).expect("Couldn't send quit signal")
+    }
+
+    fn socket_server(&'a self, scope: &'a Scope<'a, '_>) {
+        match fs::remove_file(self.socket_path) {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => panic!("IO error while trying to remove socket path {e}"),
+        };
+        let socket = UnixDatagram::bind(self.socket_path).expect("Failed to bind to socket");
+
+        loop {
+            let mut buf = [0u8; 1];
+            socket
+                .recv(&mut buf)
+                .expect("Failed to receive message from socket");
+
+            match buf {
+                OPEN => {
+                    if self
+                        .term
+                        .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        self.show_terminal_unchecked(scope)
+                    }
+                }
+                QUIT => break,
+                _ => eprintln!("Received unknown message: {:?}", buf),
+            }
+        }
+    }
 }
 
 fn main() {
@@ -220,43 +263,22 @@ fn main() {
 
     let term = AtomicI32::new(-1);
 
+    let ctx = Context {
+        args: &args,
+        term: &term,
+        master: &master,
+        socket_path: &socket_path,
+    };
+
     std::thread::scope(|scope| {
         if args.open {
-            show_terminal(&args, &master, &term, scope);
+            ctx.show_terminal_unchecked(scope);
         }
 
-        scope.spawn(|| {
-            systray_entry(
-                &args,
-                || {
-                    if let Err(term) =
-                        term.compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
-                    {
-                        kill(Pid::from_raw(term), Signal::SIGTERM)
-                            .expect("Failed to send SIGTERM to terminal process");
-                    } else {
-                        show_terminal(&args, &master, &term, scope)
-                    }
-                },
-                || send_signal(&socket_path, QUIT).expect("Couldn't send quit signal"),
-            )
-        });
+        scope.spawn(|| ctx.systray_entry(scope));
 
-        socket_server(&socket_path, || {
-            if term
-                .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
-                .is_ok()
-            {
-                show_terminal(&args, &master, &term, scope);
-            }
-        });
-
-        kill(Pid::from_raw(pid), Signal::SIGTERM).expect("Failed to send SIGTERM to child process");
-
-        let term = term.load(Ordering::Acquire);
-        if term != -1 {
-            kill(Pid::from_raw(term), Signal::SIGTERM)
-                .expect("Failed to send SIGTERM to terminal process");
-        }
+        ctx.socket_server(scope);
     });
+
+    ctx.cleanup(Pid::from_raw(pid));
 }
