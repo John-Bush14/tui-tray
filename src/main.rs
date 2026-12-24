@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tray_icon::{
-    Icon, TrayIconBuilder, TrayIconEvent,
+    Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
 
@@ -58,6 +58,22 @@ struct Args {
     open: bool,
 }
 
+impl Args {
+    fn build_tray_entry(&self, menu: Menu) -> TrayIcon {
+        let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu));
+
+        if let Some(icon_path) = &self.icon {
+            builder = builder.with_icon(load_icon(icon_path));
+        }
+
+        if let Some(name) = &self.name {
+            builder = builder.with_tooltip(name);
+        }
+
+        builder.build().expect("Failed to create tray icon")
+    }
+}
+
 fn acquire_lock(lock_path: &str) -> io::Result<Option<File>> {
     let lock_file = File::create(lock_path)?;
     match lock_file.try_lock() {
@@ -73,6 +89,25 @@ fn send_signal(socket_path: &str, signal: [u8; 1]) -> io::Result<()> {
     Ok(())
 }
 
+fn send_fd(socket: &UnixListener, fd: i32) {
+    let (stream, _) = socket
+        .accept()
+        .expect("Failed to accept connection on Unix socket");
+
+    let data = *b"F";
+    let iov = [IoSlice::new(&data)];
+    let cmsg = [ControlMessage::ScmRights(&[fd])];
+
+    let n = sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)
+        .expect("Failed to send file descriptor over Unix socket");
+
+    assert_eq!(n, data.len(), "Failed to send all data");
+
+    stream
+        .shutdown(Shutdown::Both)
+        .expect("Failed to shutdown stream");
+}
+
 fn run_with_pty(command: &str) -> pty::fork::Result<Fork> {
     let fork = Fork::from_ptmx()?;
 
@@ -85,6 +120,19 @@ fn run_with_pty(command: &str) -> pty::fork::Result<Fork> {
     }
 }
 
+fn load_icon(path: &PathBuf) -> Icon {
+    let icon_raw = image::open(path)
+        .expect("Failed to open icon image")
+        .into_rgba8();
+
+    Icon::from_rgba(
+        imageops::resize(&icon_raw, 64, 64, imageops::FilterType::Lanczos3).into_raw(),
+        64,
+        64,
+    )
+    .expect("Failed to create icon")
+}
+
 struct Context<'a> {
     args: &'a Args,
     term: &'a AtomicI32,
@@ -93,10 +141,11 @@ struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    fn cleanup(self, pid: Pid) {
+    fn cleanup(&self, pid: Pid) {
         kill(pid, Signal::SIGTERM).expect("Failed to send SIGTERM to tui process");
 
         let term = self.term.load(Ordering::Acquire);
+        println!("Cleaning up terminal process with pid: {}", term);
         if term != -1 {
             kill(Pid::from_raw(term), Signal::SIGTERM)
                 .expect("Failed to send SIGTERM to terminal process");
@@ -130,22 +179,10 @@ impl<'a> Context<'a> {
             self.term.store(-1, Ordering::Release);
         });
 
-        let (stream, _) = socket
-            .accept()
-            .expect("Failed to accept connection on Unix socket");
-
-        let data = *b"F";
-        let iov = [IoSlice::new(&data)];
-        let cmsg = [ControlMessage::ScmRights(&[self.master.as_raw_fd()])];
-        let n = sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)
-            .expect("Failed to send file descriptor");
-        assert_eq!(n, data.len(), "Failed to send all data");
-        stream
-            .shutdown(Shutdown::Both)
-            .expect("Failed to shutdown stream");
+        send_fd(&socket, self.master.as_raw_fd());
     }
 
-    fn show_terminal(&'a self, scope: &'a Scope<'a, '_>) {
+    fn toggle_terminal(&'a self, scope: &'a Scope<'a, '_>) {
         if let Err(term) = self
             .term
             .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
@@ -158,30 +195,11 @@ impl<'a> Context<'a> {
     }
 
     fn systray_entry(&'a self, scope: &'a Scope<'a, '_>) {
-        // Create right-click menu
         let menu = Menu::new();
         let quit = MenuItem::new("Quit", true, None);
         menu.append(&quit).unwrap();
 
-        // Create tray icon
-        let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu));
-
-        if let Some(icon_path) = &self.args.icon {
-            let icon = image::open(icon_path)
-                .expect("Failed to open icon image")
-                .into_rgba8();
-
-            let icon = imageops::resize(&icon, 64, 64, imageops::FilterType::Lanczos3);
-            builder = builder.with_icon(
-                Icon::from_rgba(icon.into_raw(), 64, 64).expect("Failed to create icon"),
-            );
-        }
-
-        if let Some(name) = &self.args.name {
-            builder = builder.with_tooltip(name);
-        }
-
-        let _tray = builder.build().expect("Failed to create tray icon");
+        let _tray_icon = self.args.build_tray_entry(menu);
 
         let menu_channel = MenuEvent::receiver();
         let tray_channel = TrayIconEvent::receiver();
@@ -192,18 +210,28 @@ impl<'a> Context<'a> {
                     if let Ok(event) = event
                         && event.id == quit.id()
                     {
+                        self.send_signal(QUIT).expect("Couldn't send quit signal");
+
                         break;
                     }
                 }
                 recv(tray_channel) -> event => {
                     if let Ok(TrayIconEvent::Click { .. }) = event {
-                        self.show_terminal(scope)
+                        self.toggle_terminal(scope)
                     }
                 }
             }
         }
+    }
 
-        self.send_signal(QUIT).expect("Couldn't send quit signal")
+    fn show_terminal(&'a self, scope: &'a Scope<'a, '_>) {
+        if self
+            .term
+            .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.show_terminal_unchecked(scope)
+        }
     }
 
     fn socket_server(&'a self, scope: &'a Scope<'a, '_>) {
@@ -221,15 +249,7 @@ impl<'a> Context<'a> {
                 .expect("Failed to receive message from socket");
 
             match buf {
-                OPEN => {
-                    if self
-                        .term
-                        .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        self.show_terminal_unchecked(scope)
-                    }
-                }
+                OPEN => self.show_terminal(scope),
                 QUIT => break,
                 _ => eprintln!("Received unknown message: {:?}", buf),
             }
@@ -244,16 +264,16 @@ fn main() {
         .name
         .as_deref()
         .unwrap_or_else(|| args.command.split('/').next().unwrap_or(&args.command));
-    let lock =
-        acquire_lock(&format!("/tmp/{}.lock", id)).expect("IO error while trying to aqcuire lock");
 
     let socket_path = format!("/tmp/{}.sock", id);
+    let lock = acquire_lock(&format!("/tmp/{}.lock", id)).expect("Error trying to aqcuire lock");
 
     if lock.is_none() {
         if args.open {
             send_signal(&socket_path, OPEN).expect("Failed to send open signal");
         }
-        std::process::exit(1);
+
+        return;
     }
 
     let fork = run_with_pty(&args.command).expect("Failed to fork process with pty");
@@ -278,7 +298,7 @@ fn main() {
         scope.spawn(|| ctx.systray_entry(scope));
 
         ctx.socket_server(scope);
-    });
 
-    ctx.cleanup(Pid::from_raw(pid));
+        ctx.cleanup(Pid::from_raw(pid));
+    });
 }
