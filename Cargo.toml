@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive"] }
 crossbeam-channel = "0.5.17"
-image = "0.25.10"
+image = {  version = "0.25.10", default-features = false, features = ["default-formats"] }
 muda = "0.22.3"
-nix = { version = "0.32", features = ["socket", "uio", "signal"] }
+nix = { version = "0.32", default-features = false, features = ["socket", "uio", "signal"] }
 pty = "0.2.2"
 tempfile = "3.27.0"
-tray-icon = { version = "0.29.0", features = ["ksni"] }
+tray-icon = { version = "0.29.0", default-features = false, features = ["ksni"] }
+
