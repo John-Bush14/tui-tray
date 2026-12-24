@@ -31,6 +31,8 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
+mod bridge;
+
 const OPEN: [u8; 1] = *b"O";
 const QUIT: [u8; 1] = *b"Q";
 
@@ -180,8 +182,8 @@ impl<'a> Context<'a> {
         let socket = UnixListener::bind(&path).expect("Failed to connect to temporary file");
 
         let mut term = Command::new(self.args.terminal.as_deref().unwrap_or("xdg-terminal-exec"))
-            .arg("python3")
-            .arg("/home/goppe-struyck/Documents/tui-tray/bridge.py")
+            .arg(std::env::current_exe().expect("Failed to get current executable path"))
+            .arg("bridge")
             .arg(&path)
             .spawn()
             .expect("Failed to spawn terminal process");
@@ -285,6 +287,10 @@ impl<'a> Context<'a> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("bridge") {
+        return bridge::main();
+    }
+
     let args = Args::parse();
 
     let id = args
