@@ -1,4 +1,5 @@
 use clap::Parser;
+use crossbeam_channel::select;
 use image::{Rgba, RgbaImage, imageops};
 use muda::{Menu, MenuEvent, MenuItem};
 use nix::{
@@ -29,9 +30,9 @@ use std::{
     time::Duration,
 };
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
-use crossbeam_channel::select;
 
-const OPEN: [u8; 4] = *b"open";
+const OPEN: [u8; 1] = *b"O";
+const QUIT: [u8; 1] = *b"Q";
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -64,9 +65,9 @@ fn acquire_lock(lock_path: &str) -> io::Result<Option<File>> {
     }
 }
 
-fn send_open_signal(socket_path: &str) -> io::Result<()> {
+fn send_signal(socket_path: &str, signal: [u8; 1]) -> io::Result<()> {
     let socket = UnixDatagram::unbound()?;
-    socket.send_to(b"open", socket_path)?;
+    socket.send_to(&signal, socket_path)?;
     Ok(())
 }
 
@@ -127,24 +128,25 @@ fn socket_server(socket_path: &str, mut open_terminal: impl FnMut()) {
     match fs::remove_file(socket_path) {
         Ok(_) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => panic!("IO error while trying to remove socket path {e}")
+        Err(e) => panic!("IO error while trying to remove socket path {e}"),
     };
     let socket = UnixDatagram::bind(socket_path).expect("Failed to bind to socket");
 
     loop {
-        let mut buf = [0u8; 4];
+        let mut buf = [0u8; 1];
         socket
             .recv(&mut buf)
             .expect("Failed to receive message from socket");
 
         match buf {
             OPEN => open_terminal(),
+            QUIT => break,
             _ => eprintln!("Received unknown message: {:?}", buf),
         }
     }
 }
 
-fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce() -> !) {
+fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce()) {
     // Create right-click menu
     let menu = Menu::new();
     let quit = MenuItem::new("Quit", true, None);
@@ -167,7 +169,7 @@ fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnO
         builder = builder.with_tooltip(name);
     }
 
-    let tray = builder.build().expect("Failed to create tray icon");
+    let _tray = builder.build().expect("Failed to create tray icon");
 
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayIconEvent::receiver();
@@ -178,7 +180,7 @@ fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnO
                 if let Ok(event) = event
                     && event.id == quit.id()
                 {
-                    cleanup()
+                    break;
                 }
             }
 
@@ -189,6 +191,8 @@ fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnO
             }
         }
     }
+
+    cleanup()
 }
 
 fn main() {
@@ -205,7 +209,7 @@ fn main() {
 
     if lock.is_none() {
         if args.open {
-            send_open_signal(&socket_path).expect("Failed to send open signal");
+            send_signal(&socket_path, OPEN).expect("Failed to send open signal");
         }
         std::process::exit(1);
     }
@@ -235,18 +239,7 @@ fn main() {
                         show_terminal(&args, &master, &term, scope)
                     }
                 },
-                || {
-                    kill(Pid::from_raw(pid), Signal::SIGTERM)
-                        .expect("Failed to send SIGTERM to child process");
-
-                    let term = term.load(Ordering::Acquire);
-                    if term != -1 {
-                        kill(Pid::from_raw(term), Signal::SIGTERM)
-                            .expect("Failed to send SIGTERM to terminal process");
-                    }
-
-                    std::process::exit(0)
-                },
+                || send_signal(&socket_path, QUIT).expect("Couldn't send quit signal"),
             )
         });
 
@@ -258,5 +251,13 @@ fn main() {
                 show_terminal(&args, &master, &term, scope);
             }
         });
+
+        kill(Pid::from_raw(pid), Signal::SIGTERM).expect("Failed to send SIGTERM to child process");
+
+        let term = term.load(Ordering::Acquire);
+        if term != -1 {
+            kill(Pid::from_raw(term), Signal::SIGTERM)
+                .expect("Failed to send SIGTERM to terminal process");
+        }
     });
 }
