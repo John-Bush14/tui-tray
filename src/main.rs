@@ -1,7 +1,6 @@
 use clap::Parser;
 use crossbeam_channel::select;
 use image::{Rgba, RgbaImage, imageops};
-use muda::{Menu, MenuEvent, MenuItem};
 use nix::{
     libc,
     sys::{
@@ -29,7 +28,7 @@ use std::{
     thread::{Scope, Thread, sleep},
     time::Duration,
 };
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent, menu::{Menu, MenuEvent, MenuItem}};
 
 const OPEN: [u8; 1] = *b"O";
 const QUIT: [u8; 1] = *b"Q";

@@ -7,7 +7,6 @@ edition = "2024"
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive"] }
 crossbeam-channel = "0.5.17"
 image = {  version = "0.25.10", default-features = false, features = ["default-formats"] }
-muda = "0.22.3"
 nix = { version = "0.32", default-features = false, features = ["socket", "uio", "signal"] }
 pty = "0.2.2"
 tempfile = "3.27.0"
