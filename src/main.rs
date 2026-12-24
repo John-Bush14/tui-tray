@@ -1,0 +1,266 @@
+use clap::Parser;
+use image::{Rgba, RgbaImage, imageops};
+use muda::{Menu, MenuEvent, MenuItem};
+use nix::{
+    libc,
+    sys::{
+        signal::{Signal, kill},
+        socket::{ControlMessage, MsgFlags, sendmsg},
+    },
+    unistd::Pid,
+};
+use pty::fork::{Fork, Master};
+use std::{
+    fs::{self, File, TryLockError},
+    io::{self, ErrorKind, IoSlice, Write},
+    mem::DropGuard,
+    net::Shutdown,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            net::{UnixDatagram, UnixListener, UnixStream},
+            process::CommandExt,
+        },
+    },
+    path::PathBuf,
+    process::{Child, Command},
+    sync::atomic::{AtomicI32, Ordering},
+    thread::{Scope, Thread, sleep},
+    time::Duration,
+};
+use tao::{
+    event::{Event, StartCause},
+    event_loop::{ControlFlow, EventLoopBuilder},
+    platform::unix::EventLoopBuilderExtUnix,
+};
+use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use crossbeam_channel::select;
+
+const OPEN: [u8; 4] = *b"open";
+
+#[derive(Parser)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    #[arg(last = true)]
+    command: String,
+
+    #[arg(long, short)]
+    name: Option<String>,
+
+    #[arg(long, short)]
+    icon: Option<PathBuf>,
+
+    #[arg(long, short)]
+    terminal: Option<String>,
+
+    #[arg(long, short)]
+    keep_reading: bool,
+
+    #[arg(long, short)]
+    open: bool,
+}
+
+fn acquire_lock(lock_path: &str) -> io::Result<Option<File>> {
+    let lock_file = File::create(lock_path)?;
+    match lock_file.try_lock() {
+        Ok(_) => Ok(Some(lock_file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn send_open_signal(socket_path: &str) -> io::Result<()> {
+    let socket = UnixDatagram::unbound()?;
+    socket.send_to(b"open", socket_path)?;
+    Ok(())
+}
+
+fn run_with_pty(command: &str) -> pty::fork::Result<Fork> {
+    let fork = Fork::from_ptmx()?;
+
+    if let Fork::Parent(..) = fork {
+        Ok(fork)
+    } else {
+        let err = Command::new(command).exec();
+
+        panic!("Failed to execute command because of: {:?}", err)
+    }
+}
+
+fn show_terminal<'a, 'env>(
+    args: &Args,
+    master: &Master,
+    term_pid: &'env AtomicI32,
+    scope: &'a Scope<'a, 'env>,
+) {
+    let tempdir = tempfile::tempdir().expect("Failed to create temporary directory");
+    let path = tempdir.path().join("socket");
+
+    let socket = UnixListener::bind(&path).expect("Failed to connect to temporary file");
+
+    let mut term = Command::new(args.terminal.as_deref().unwrap_or("xdg-terminal-exec"))
+        .arg("python3")
+        .arg("/home/goppe-struyck/Documents/tui-tray/bridge.py")
+        .arg(&path)
+        .spawn()
+        .expect("Failed to spawn terminal process");
+
+    term_pid.store(term.id() as i32, Ordering::Release);
+
+    scope.spawn(move || {
+        term.wait().expect("Failed to wait for terminal process");
+
+        term_pid.store(-1, Ordering::Release);
+    });
+
+    let (stream, _) = socket
+        .accept()
+        .expect("Failed to accept connection on Unix socket");
+
+    let data = *b"F";
+    let iov = [IoSlice::new(&data)];
+    let cmsg = [ControlMessage::ScmRights(&[master.as_raw_fd()])];
+    let n = sendmsg::<()>(stream.as_raw_fd(), &iov, &cmsg, MsgFlags::empty(), None)
+        .expect("Failed to send file descriptor");
+    assert_eq!(n, data.len(), "Failed to send all data");
+    stream
+        .shutdown(Shutdown::Both)
+        .expect("Failed to shutdown stream");
+}
+
+fn socket_server(socket_path: &str, mut open_terminal: impl FnMut()) {
+    match fs::remove_file(socket_path) {
+        Ok(_) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => panic!("IO error while trying to remove socket path {e}")
+    };
+    let socket = UnixDatagram::bind(socket_path).expect("Failed to bind to socket");
+
+    loop {
+        let mut buf = [0u8; 4];
+        socket
+            .recv(&mut buf)
+            .expect("Failed to receive message from socket");
+
+        match buf {
+            OPEN => open_terminal(),
+            _ => eprintln!("Received unknown message: {:?}", buf),
+        }
+    }
+}
+
+fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce()) {
+    // Create right-click menu
+    let menu = Menu::new();
+    let quit = MenuItem::new("Quit", true, None);
+    menu.append(&quit).unwrap();
+
+    // Create tray icon
+    let mut builder = TrayIconBuilder::new().with_menu(Box::new(menu));
+
+    if let Some(icon_path) = &args.icon {
+        let icon = image::open(icon_path)
+            .expect("Failed to open icon image")
+            .into_rgba8();
+
+        let icon = imageops::resize(&icon, 64, 64, imageops::FilterType::Lanczos3);
+        builder = builder
+            .with_icon(Icon::from_rgba(icon.into_raw(), 64, 64).expect("Failed to create icon"));
+    }
+
+    if let Some(name) = &args.name {
+        builder = builder.with_tooltip(name);
+    }
+
+    let tray = builder.build().expect("Failed to create tray icon");
+
+    let menu_channel = MenuEvent::receiver();
+    let tray_channel = TrayIconEvent::receiver();
+
+    loop {
+        select! {
+            recv(menu_channel) -> event => {
+                if let Ok(event) = event
+                    && event.id == quit.id()
+                {
+                    cleanup();
+                    break;
+                }
+            }
+
+            recv(tray_channel) -> event => {
+                if let Ok(tray_icon::TrayIconEvent::Click { .. }) = event {
+                    open_terminal();
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let args = Args::parse();
+
+    let id = args
+        .name
+        .as_deref()
+        .unwrap_or_else(|| args.command.split('/').next().unwrap_or(&args.command));
+    let lock =
+        acquire_lock(&format!("/tmp/{}.lock", id)).expect("IO error while trying to aqcuire lock");
+
+    let socket_path = format!("/tmp/{}.sock", id);
+
+    if lock.is_none() {
+        if args.open {
+            send_open_signal(&socket_path).expect("Failed to send open signal");
+        }
+        std::process::exit(1);
+    }
+
+    let fork = run_with_pty(&args.command).expect("Failed to fork process with pty");
+    let Fork::Parent(pid, master) = fork else {
+        unreachable!()
+    };
+
+    let term = AtomicI32::new(-1);
+
+    std::thread::scope(|scope| {
+        if args.open {
+            show_terminal(&args, &master, &term, scope);
+        }
+
+        scope.spawn(|| {
+            systray_entry(
+                &args,
+                || {
+                    if let Err(term) =
+                        term.compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+                    {
+                        kill(Pid::from_raw(term), Signal::SIGTERM)
+                            .expect("Failed to send SIGTERM to terminal process");
+                    } else {
+                        show_terminal(&args, &master, &term, scope)
+                    }
+                },
+                || {
+                    kill(Pid::from_raw(pid), Signal::SIGTERM)
+                        .expect("Failed to send SIGTERM to child process");
+
+                    let term = term.load(Ordering::Acquire);
+                    if term != -1 {
+                        kill(Pid::from_raw(term), Signal::SIGTERM)
+                            .expect("Failed to send SIGTERM to terminal process");
+                    }
+                },
+            )
+        });
+
+        socket_server(&socket_path, || {
+            if term
+                .compare_exchange(-1, 0, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                show_terminal(&args, &master, &term, scope);
+            }
+        });
+    });
+}
