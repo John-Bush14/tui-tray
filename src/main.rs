@@ -28,11 +28,6 @@ use std::{
     thread::{Scope, Thread, sleep},
     time::Duration,
 };
-use tao::{
-    event::{Event, StartCause},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    platform::unix::EventLoopBuilderExtUnix,
-};
 use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 use crossbeam_channel::select;
 
@@ -149,7 +144,7 @@ fn socket_server(socket_path: &str, mut open_terminal: impl FnMut()) {
     }
 }
 
-fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce()) {
+fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnOnce() -> !) {
     // Create right-click menu
     let menu = Menu::new();
     let quit = MenuItem::new("Quit", true, None);
@@ -183,8 +178,7 @@ fn systray_entry(args: &Args, mut open_terminal: impl FnMut(), cleanup: impl FnO
                 if let Ok(event) = event
                     && event.id == quit.id()
                 {
-                    cleanup();
-                    break;
+                    cleanup()
                 }
             }
 
@@ -250,6 +244,8 @@ fn main() {
                         kill(Pid::from_raw(term), Signal::SIGTERM)
                             .expect("Failed to send SIGTERM to terminal process");
                     }
+
+                    std::process::exit(0)
                 },
             )
         });

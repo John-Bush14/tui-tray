@@ -10,6 +10,5 @@ image = "0.25.10"
 muda = "0.22.3"
 nix = { version = "0.32", features = ["socket", "uio", "signal"] }
 pty = "0.2.2"
-tao = "0.38.0"
 tempfile = "3.27.0"
 tray-icon = { version = "0.29.0", features = ["ksni"] }
