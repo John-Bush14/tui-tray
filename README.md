@@ -1,6 +1,13 @@
 # TUI-TRAY
 
-Simple script to easily give a TUI its own system tray entry and background process.
+Simple program to easily give a TUI its own system tray entry and background process.
+
+## Installation
+```bash
+git clone https://github.com/John-Bush14/tui-tray.git
+cd tui-tray
+cargo install --path .
+```
 
 ## CLI Usage
 ```bash
@@ -11,7 +18,7 @@ tui-tray [OPTIONS] [..TUI_COMMAND]
 | Option | Description |
 |--------|-------------|
 | `--name` | Name of the tray entry |
-| `--logo` | Path to the logo image file |
+| `--icon` | Path to the logo image file |
 | `--terminal` | Terminal emulator to use |
 | `--open` | Opens the TUI if not yet opened |
 | `--keep-draining` | Keeps reading from the TUI even if it's closed |
