@@ -3,6 +3,7 @@ use nix::{
         select::{self, FdSet}, signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction}, socket::{ControlMessageOwned, MsgFlags, recvmsg}, time::TimeVal,
     }, unistd::read,
 };
+use pty::fork::Master;
 use std::{
     io::{self, IoSlice, IoSliceMut}, os::{
         fd::{AsRawFd, BorrowedFd, RawFd}, unix::net::UnixStream,
@@ -21,8 +22,6 @@ pub fn main() {
     setup_resize_handler(master, stdin);
 
     send_resize(master, stdin).expect("Failed to send initial resize");
-
-
 
     let stdin = unsafe { BorrowedFd::borrow_raw(stdin) };
     let master = unsafe { BorrowedFd::borrow_raw(master) };
@@ -58,6 +57,13 @@ fn copy_all(mut buf: &mut [u8], src: BorrowedFd, dst: BorrowedFd) -> io::Result<
     }
 
     Ok(())
+}
+
+pub fn resize_slightly(master: RawFd) {
+    let mut ws = get_winsize(master).expect("Failed to get winsize");
+    ws.ws_row += 1;
+    resize_pty(master, ws).expect("Failed to resize pty");
+    unsafe {libc::write(master, c"".as_ptr().cast(), 1)}; // try to force update
 }
 
 fn setup_resize_handler(master: RawFd, stdin: RawFd) {

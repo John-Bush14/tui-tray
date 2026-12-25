@@ -2,12 +2,11 @@ use clap::Parser;
 use crossbeam_channel::{Receiver, Sender, select};
 use image::imageops;
 use nix::{
-    sys::{
+    poll::{self, PollFd, PollFlags, PollTimeout}, sys::{
         signal::{Signal as PsSignal, kill},
         socket::{ControlMessage, MsgFlags, sendmsg},
         wait::{WaitPidFlag, WaitStatus, waitpid},
-    },
-    unistd::Pid,
+    }, unistd::Pid,
 };
 use pty::fork::{Fork, Master};
 use std::{
@@ -15,7 +14,7 @@ use std::{
     io::{self, IoSlice},
     net::Shutdown,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, BorrowedFd},
         unix::{
             net::{UnixDatagram, UnixListener},
             process::CommandExt,
@@ -30,6 +29,8 @@ use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
+
+use crate::bridge::resize_slightly;
 
 mod bridge;
 
@@ -162,7 +163,6 @@ impl<'a> Context<'a> {
         };
 
         let term = self.term.load(Ordering::Acquire);
-        println!("Cleaning up terminal process with pid: {}", term);
         if term != -1 {
             kill(Pid::from_raw(term), PsSignal::SIGTERM)
                 .expect("Failed to send SIGTERM to terminal process");
@@ -173,6 +173,47 @@ impl<'a> Context<'a> {
 
     fn send_signal(&self, signal: [u8; 1]) -> io::Result<()> {
         send_signal(self.socket_path, signal)
+    }
+
+    fn on_term_quit(&self) {
+        self.term.store(-1, Ordering::Release);
+
+        if !ps_is_alive(self.tui_pid) {
+            self.systray_quit
+                .send(())
+                .expect("Failed to send quit signal to systray thread");
+            self.send_signal(QUIT)
+                .expect("Failed to send quit signal to socket server");
+        }
+
+        resize_slightly(self.master.as_raw_fd());
+        
+        if self.args.keep_reading {
+            self.keep_reading();
+        }
+    }
+
+    #[inline(never)]
+    fn keep_reading(&self) {
+        let master = unsafe { BorrowedFd::borrow_raw(self.master.as_raw_fd()) };
+        let mut fds = [PollFd::new(master, PollFlags::POLLIN)];
+        let mut buf = [0u8; 4096];
+
+        while self.term.load(Ordering::Relaxed) == -1 {
+            nix::poll::poll(&mut fds, PollTimeout::NONE).expect("Failed to poll master fd");
+        
+            if self.term.load(Ordering::Relaxed) == -1 {
+                let n = match nix::unistd::read(master, &mut buf) {
+                    Ok(n) => n,
+                    Err(nix::errno::Errno::EIO) => break,
+                    Err(e) => panic!("Failed to read from master fd: {:?}", e),
+                };
+
+                if n == 0 {
+                    break;
+                }
+            }
+        }
     }
 
     fn show_terminal_unchecked(&'a self, scope: &'a Scope<'a, '_>) {
@@ -193,15 +234,7 @@ impl<'a> Context<'a> {
         scope.spawn(move || {
             term.wait().expect("Failed to wait for terminal process");
 
-            self.term.store(-1, Ordering::Release);
-
-            if !ps_is_alive(self.tui_pid) {
-                self.systray_quit
-                    .send(())
-                    .expect("Failed to send quit signal to systray thread");
-                self.send_signal(QUIT)
-                    .expect("Failed to send quit signal to socket server");
-            }
+            self.on_term_quit();
         });
 
         send_fd(&socket, self.master.as_raw_fd());
